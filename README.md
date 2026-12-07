@@ -4,6 +4,14 @@ An event-driven incremental ETL pipeline on Google Cloud. When a daily orders CS
 
 It is built to be **safe to re-run**: loading the same file twice, or retrying after a failure, does not create duplicates.
 
+The same Docker image runs in three places:
+
+| Where | How | Section |
+|---|---|---|
+| Google Cloud | Cloud Run, triggered by Eventarc | [Deploy to Cloud Run](#deploy-to-cloud-run) |
+| Kubernetes | Deployment + StatefulSet, manifests in `k8s/` | [Run on Kubernetes](#run-on-kubernetes) |
+| Your machine | Docker Compose with a local PostgreSQL | [Run locally with Docker Compose](#run-locally-with-docker-compose) |
+
 ## What this project demonstrates
 
 - **Incremental loading** driven by a watermark (`max(updated_at)` already in the warehouse) instead of reloading everything each day.
@@ -12,6 +20,8 @@ It is built to be **safe to re-run**: loading the same file twice, or retrying a
 - **Validation before writing**: staged row counts must match the cleaned data before any merge runs, and invalid rows are flagged rather than silently dropped.
 - **Serverless, event-driven design** on GCP: Cloud Storage, Eventarc and Cloud Run, with credentials in Secret Manager and a private (IAM-protected) service.
 - **A small, well-defined API** with FastAPI, including health and readiness checks.
+- **Containerization** with a slim, non-root Docker image and a Docker Compose stack for local development.
+- **Kubernetes deployment**: the API as a Deployment with readiness and liveness probes, PostgreSQL as a StatefulSet with a persistent volume, and configuration in Secrets and ConfigMaps.
 
 ## Architecture
 
@@ -38,14 +48,36 @@ flowchart LR
 7. Load order is **products, customers, then orders**, so an order never lands before its product or customer.
 8. The response reports what happened, including the watermark before and after the load.
 
+### On Kubernetes
+
+```mermaid
+flowchart LR
+    U[kubectl port-forward / curl] --> S[Service: incremental-load]
+    S --> P[Deployment: FastAPI Pod]
+    P -- DATABASE_URL from Secret --> DB[Service: postgres]
+    DB --> SS[StatefulSet: postgres-0]
+    SS --- V1[(PersistentVolume: pgdata)]
+    CM[ConfigMap: init.sql] -. creates tables on first start .-> SS
+    P --- V2[(PersistentVolume: output)]
+```
+
+The pipeline code is the same. Files are uploaded to `POST /load` instead of arriving through Eventarc, and the app reaches the database through the `postgres` Service name, which Kubernetes DNS resolves inside the cluster.
+
 ## Repository layout
 
 | File | Purpose |
 |---|---|
 | `incremental_load.py` | The pipeline itself: connection, watermark, cleaning, staging, merging. Usable as a library or from the command line. |
-| `main.py` | FastAPI wrapper that exposes the pipeline as a web service for Cloud Run. |
-| `requirements.txt` | Python dependencies for the buildpack. |
-| `Procfile` | Start command: `uvicorn main:app --host 0.0.0.0 --port $PORT`. |
+| `main.py` | FastAPI wrapper that exposes the pipeline as a web service. |
+| `requirements.txt` | Python dependencies. |
+| `Dockerfile` | Builds the service image: Python 3.12 slim, runs as a non-root user, one uvicorn worker. |
+| `docker-compose.yml` | Local stack: the API plus PostgreSQL 16, with `init.sql` creating the tables. |
+| `init.sql` | Table definitions with primary keys. Used by Docker Compose and copied into `k8s/05-db-schema.yaml`. |
+| `k8s/00-secret.yaml` | Secret with the database user, password, name and `DATABASE_URL`. |
+| `k8s/05-db-schema.yaml` | ConfigMap holding `init.sql`. |
+| `k8s/10-postgres.yaml` | PostgreSQL 16 as a StatefulSet with a 1 Gi persistent volume, plus its Service. |
+| `k8s/20-app.yaml` | The API as a Deployment with probes and resource limits, its Service, and a volume for output files. |
+| `Procfile` | Start command used only if the image is built with buildpacks instead of the Dockerfile. |
 | `incremetal_load.ipynb` | The original notebook prototype the script was converted from. |
 
 ## API endpoints
@@ -111,7 +143,11 @@ Notes:
 
 **Secrets and access.** The database URL is stored in Secret Manager and injected as an environment variable. The service is private and only callable by identities with the Cloud Run Invoker role.
 
-**One request at a time.** The staging tables have fixed names, so the service should run with a concurrency of 1 to avoid two files colliding.
+**One request at a time.** The staging tables have fixed names, so two loads running at once would overwrite each other's staged rows. Everywhere it runs, the service is limited to one load at a time: `--concurrency 1` on Cloud Run, `--workers 1` in the Dockerfile, and `replicas: 1` with the `Recreate` update strategy on Kubernetes (so an old and a new Pod never overlap during a rollout). Giving each run its own staging table names would remove this limit.
+
+**PostgreSQL as a StatefulSet, the API as a Deployment.** The API keeps no state, so any copy can replace another. The database must keep its data, so the StatefulSet gives its Pod a stable name (`postgres-0`) and its own volume (`pgdata-postgres-0`) that is reattached whenever the Pod is replaced.
+
+**Probes use the existing endpoints.** Kubernetes uses `/ready` (which checks the database) as the readiness probe, so the Pod receives no traffic until the database is reachable, and `/health` as the liveness probe, so a hung process is restarted. An init container also waits for PostgreSQL before the app starts, like `depends_on` with a health check in Compose.
 
 ## Database requirements
 
@@ -124,14 +160,14 @@ Notes:
 | `customers` | `customer_id` (integer), `customer_name`, `email`, `country` |
 | `products` | `product`, `category`, `unit_price` |
 
-Making `order_id`, `customer_id` and `product` primary keys is recommended so duplicate rows can never be created.
+`init.sql` creates all three tables with `order_id`, `customer_id` and `product` as primary keys, so duplicate rows can never be created. Docker Compose and Kubernetes run it automatically the first time the database starts with an empty volume.
 
 ## Configuration
 
 | Variable | Required | Description |
 |---|---|---|
 | `DATABASE_URL` | Yes | `postgresql://USER:PASSWORD@HOST:5432/DBNAME`. For Cloud SQL: `postgresql://USER:PASSWORD@/DBNAME?host=/cloudsql/PROJECT:REGION:INSTANCE`. Special characters in the password must be URL-encoded (`@` becomes `%40`). |
-| `OUTPUT_DIR` | No | Where flagged-orders files and the error log are written. Defaults to the system temp directory. |
+| `OUTPUT_DIR` | No | Where flagged-orders files and the error log are written. Defaults to `/tmp`. Docker Compose sets `/tmp/output` (mounted to `./output`); Kubernetes sets `/data` (a persistent volume). |
 
 ## Run locally
 
@@ -149,6 +185,88 @@ uvicorn main:app --reload
 curl -X POST -F "file=@orders_20261108.csv" http://localhost:8000/load
 ```
 
+## Run locally with Docker Compose
+
+Requires Docker Desktop. This starts the API and a PostgreSQL 16 database, and creates the tables from `init.sql`.
+
+```bash
+docker compose up --build
+curl http://localhost:8080/ready
+curl -X POST -F "file=@orders_20261023.csv" http://localhost:8080/load
+docker compose down -v      # stop and wipe the local database
+```
+
+Flagged-orders files and `error_log.txt` appear in `./output`.
+
+## Run on Kubernetes
+
+Tested on Docker Desktop's built-in Kubernetes (kubeadm cluster, single node). The manifests use the image built by Docker Compose with `imagePullPolicy: Never`, so no image registry is needed.
+
+**1. Create a cluster.** In Docker Desktop, open **Kubernetes** and choose **Create cluster**, then **Kubeadm**. Check it:
+
+```bash
+kubectl config use-context docker-desktop
+kubectl get nodes          # one node, STATUS Ready
+```
+
+**2. Build the image.**
+
+```bash
+docker compose build       # produces incremetntal_load_pipeline-api:latest
+```
+
+**3. Deploy everything.**
+
+```bash
+kubectl apply -f k8s/
+kubectl get pods -w        # wait for postgres-0 and incremental-load-... to show 1/1 Running
+```
+
+**4. Connect and load data.** Keep the port-forward running in one terminal and use another for requests. On Windows PowerShell, type `curl.exe` instead of `curl`.
+
+```bash
+kubectl port-forward svc/incremental-load 8080:80
+
+curl http://localhost:8080/ready
+curl -X POST -F "file=@orders_20261023.csv" http://localhost:8080/load
+curl -X POST -F "file=@orders_20261024.csv" http://localhost:8080/load
+curl -X POST -F "file=@orders_20261025.csv" http://localhost:8080/load
+```
+
+The interactive API docs are at `http://localhost:8080/docs` while the port-forward runs.
+
+**5. Inspect.**
+
+```bash
+kubectl exec -it postgres-0 -- psql -U pipeline -d orders_db \
+  -c "select count(*), max(updated_at) from orders;"
+kubectl exec deploy/incremental-load -- ls /data      # flagged files and error log
+kubectl logs deploy/incremental-load
+```
+
+**6. Test self-healing.** Delete a Pod and watch its controller replace it. Because PostgreSQL's data is on a persistent volume, the row count is the same afterwards.
+
+```bash
+kubectl delete pod postgres-0
+kubectl get pods -w
+```
+
+**After a code change:** run `docker compose build`, then `kubectl rollout restart deployment/incremental-load`.
+
+**Clean up:** `kubectl delete -f k8s/` removes everything except the database volume. To wipe the data too, run `kubectl delete pvc pgdata-postgres-0`.
+
+### Results on Kubernetes
+
+Loading the three sample files in order. Each load starts from the watermark the previous one left in the database:
+
+| File | Watermark before | Watermark after | Rows in file | Orders loaded |
+|---|---|---|---|---|
+| `orders_20261023.csv` | `1900-01-01` (empty table) | `2026-10-23 23:58:25` | 98 | 95 |
+| `orders_20261024.csv` | `2026-10-23 23:58:25` | `2026-10-24 23:58:40` | 102 | 95 |
+| `orders_20261025.csv` | `2026-10-24 23:58:40` | `2026-10-25 23:37:09` | 100 | 98 |
+
+Re-uploading a file that was already loaded adds no duplicate rows.
+
 ## Deploy to Cloud Run
 
 ```bash
@@ -162,7 +280,7 @@ gcloud services enable run.googleapis.com cloudbuild.googleapis.com \
 # store the database URL as a secret
 echo -n "postgresql://USER:PASSWORD@HOST:5432/DBNAME" | gcloud secrets create DATABASE_URL --data-file=-
 
-# build from source (uses the Procfile) and deploy as a private service
+# build from source (uses the Dockerfile) and deploy as a private service
 gcloud run deploy incremental-load \
   --source . \
   --region $REGION \
@@ -244,13 +362,19 @@ Illustrative shape of a successful load (values are examples):
 | `MERGE command cannot affect row a second time` | Two source rows share the same key (for example product names that differ only by case, if the cleaning step is changed). |
 | Response status 409 on `/load` | A row-count check blocked a merge. See `error_log.txt` and the logs. |
 | Changes to code or secrets have no effect | Running instances keep old values. Deploy a new revision. |
+| `kubectl`: connection to `localhost:8080` refused | `kubectl` has no cluster selected, or the cluster was never created. Create it in Docker Desktop, then run `kubectl config use-context docker-desktop`. |
+| Pod shows `ErrImageNeverPull` | The cluster cannot see the local image. Check the name with `docker images` and that the cluster type is kubeadm, not kind. |
+| Pod shows `CrashLoopBackOff` | Run `kubectl logs deploy/incremental-load` for the app's error and `kubectl describe pod <name>` for events. |
+| Kubernetes: `relation "orders" does not exist` | `init.sql` only runs on an empty volume. Delete the StatefulSet and `pgdata-postgres-0` volume, then apply again (this wipes the data). |
 
 ## Known limitations and possible improvements
 
 - **No automated tests** yet. The transform functions (`build_orders`, `build_customers`, `build_products`) are pure and would be straightforward to unit test.
 - **Merges are separate transactions** for products, customers and orders. A failure partway can leave an earlier table loaded. A re-run heals it, but running all three in one transaction would make the load all-or-nothing.
 - **Rejected files are only visible in logs.** A row-count mismatch or missing column returns a success status to Eventarc so it is not retried, but there is no alert. A load-log table and failure alerts would close this gap.
-- **Flagged rows are written to ephemeral disk** (`/tmp`), which is lost when the instance recycles. Writing them to a bucket would preserve them.
+- **Flagged rows on Cloud Run are written to ephemeral disk** (`/tmp`), which is lost when the instance recycles. Writing them to a bucket would preserve them. (Docker Compose and Kubernetes keep them on a mounted volume.)
+- **Only one load at a time** because of the fixed staging table names (see [Design decisions](#design-decisions)), so the Kubernetes Deployment cannot be scaled past one replica yet.
+- **The Kubernetes setup is for local use.** The Secret holds a development password in plain text, and the image is not pushed to a registry. A shared cluster would need a registry, a secret manager and an Ingress.
 - **Customers are built from every row in the file** with the first occurrence winning, regardless of `updated_at`.
 - **Product names in `orders`** are not normalized the same way as in `products`, so a join on product name can miss if the source casing varies.
 - **Duplicate customer identities** (different IDs, same person) are not resolved. A canonical customer ID in a view would handle this without altering source IDs.

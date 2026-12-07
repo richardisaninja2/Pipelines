@@ -59,7 +59,11 @@ def get_watermark(engine) -> str:
     """Latest updated_at already loaded into the orders table."""
     result = pd.read_sql("select max(updated_at) from orders", con=engine)
     value = pd.to_datetime(result.iloc[0, 0])
-    return value.tz_localize(None).strftime("%Y-%m-%d %H:%M:%S")
+    if pd.isna(value):
+        return "1900-01-01 00:00:00"  # first run: load everything
+    else:
+        value = pd.to_datetime(result.iloc[0, 0])
+        return value.tz_localize(None).strftime("%Y-%m-%d %H:%M:%S")
 
 
 # --------------------------------------------------------------------------- #

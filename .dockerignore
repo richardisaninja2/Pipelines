@@ -1,0 +1,27 @@
+# Secrets never go into the image; pass them at runtime instead
+.env
+*.env
+
+# Data files and outputs
+*.csv
+error_log.txt
+
+# Notebook prototype, not needed to run the service
+*.ipynb
+.ipynb_checkpoints/
+
+# Python and tooling clutter
+__pycache__/
+*.pyc
+.venv/
+venv/
+.pytest_cache/
+.git/
+.gitignore
+.vscode/
+.idea/
+
+# Docker files themselves
+Dockerfile
+docker-compose.yml
+.dockerignore

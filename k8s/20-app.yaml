@@ -1,0 +1,100 @@
+# The FastAPI app: a disk for output files, a Deployment (runs and restarts the Pod)
+# and a Service (one stable address in front of it).
+
+# flagged_<file>.csv and error_log.txt are written to OUTPUT_DIR. This disk keeps them
+# when the Pod restarts, like the ./output folder mount in docker-compose.yml.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: incremental-load-output
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 256Mi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: incremental-load
+spec:
+  # Keep this at 1 (same reason as --workers 1 in the Dockerfile): every load writes
+  # to the same staging tables (orders_temp, ...), so loads must never overlap.
+  replicas: 1
+  # On an update, stop the old Pod before starting the new one, so two copies
+  # never run at the same time.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: incremental-load
+  template:
+    metadata:
+      labels:
+        app: incremental-load
+    spec:
+      initContainers:
+        # The app runs as the non-root user 10001 (see the Dockerfile), but a new
+        # disk is owned by root. Hand /data to that user before the app starts.
+        - name: fix-output-permissions
+          image: postgres:16   # already on your machine; any image with a shell works
+          command: ["sh", "-c", "chown -R 10001:10001 /data"]
+          securityContext:
+            runAsUser: 0
+          volumeMounts:
+            - name: output
+              mountPath: /data
+        # Wait until Postgres accepts connections, like depends_on: service_healthy.
+        - name: wait-for-postgres
+          image: postgres:16
+          command: ["sh", "-c", "until pg_isready -h postgres -p 5432; do echo waiting for postgres; sleep 2; done"]
+      containers:
+        - name: app
+          # Built by `docker compose build`. After a code change: rebuild with Compose,
+          # then run: kubectl rollout restart deployment/incremental-load
+          image: incremetntal_load_pipeline-api:latest
+          # Use the image built on this machine; never try to download it.
+          imagePullPolicy: Never
+          ports:
+            - containerPort: 8080
+          envFrom:
+            - secretRef:
+                name: incremental-load-db
+          env:
+            - name: OUTPUT_DIR
+              value: /data
+          volumeMounts:
+            - name: output
+              mountPath: /data
+          # /ready checks the database connection: until it passes, no traffic is sent.
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: 8080
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          # /health only checks the app itself: if it fails 3 times, the container restarts.
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            initialDelaySeconds: 15
+            periodSeconds: 20
+          resources:
+            requests: { cpu: 100m, memory: 256Mi }
+            limits:   { cpu: "1", memory: 1Gi }   # pandas holds the whole CSV in memory
+      volumes:
+        - name: output
+          persistentVolumeClaim:
+            claimName: incremental-load-output
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: incremental-load
+spec:
+  selector:
+    app: incremental-load
+  ports:
+    - port: 80          # what port-forward and other Pods connect to
+      targetPort: 8080  # the app's port inside the container

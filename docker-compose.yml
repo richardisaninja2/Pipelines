@@ -1,0 +1,40 @@
+# Local development: the API container plus a throwaway PostgreSQL 16.
+#   docker compose up --build
+#   curl http://localhost:8080/ready
+#   curl -X POST -F "file=@orders_20261108.csv" http://localhost:8080/load
+#   docker compose down -v      # stop and wipe the local database
+
+services:
+  db:
+    image: postgres:16          # MERGE needs PostgreSQL 15+
+    environment:
+      POSTGRES_USER: pipeline
+      POSTGRES_PASSWORD: pipeline
+      POSTGRES_DB: orders_db
+    ports:
+      - "5432:5432"             # so you can also connect from DBeaver/psql on your machine
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./init.sql:/docker-entrypoint-initdb.d/init.sql:ro   # creates tables on first start
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U pipeline -d orders_db"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  api:
+    build: .
+    ports:
+      - "8080:8080"
+    environment:
+      # "db" is the compose service name, which acts as the hostname on the compose network
+      DATABASE_URL: postgresql://pipeline:pipeline@db:5432/orders_db
+      OUTPUT_DIR: /tmp/output
+    volumes:
+      - ./output:/tmp/output    # flagged CSVs and error_log.txt show up in ./output
+    depends_on:
+      db:
+        condition: service_healthy   # wait until Postgres accepts connections
+
+volumes:
+  pgdata:
